@@ -64,7 +64,7 @@ using Sides=unsigned;
 constexpr Sides Left=1,Right=2,Both=Left|Right;
 inline int sideIndex(Sides side){return side==Right?1:0;}
 inline Sides otherSide(Sides side){return side==Right?Left:Right;}
-inline int tiltAngle(int depth){return depth==1?24:depth==3?54:40;}
+inline int tiltAngle(int depth){return depth==1?16:depth==3?32:24;}
 constexpr int speedMin=50,speedMax=200,speedStep=5;
 inline int snapSpeed(int percent){
     percent=clamp(percent,speedMin,speedMax);
@@ -91,7 +91,7 @@ struct Screen {
     int thumb() const{
         return min(clamp(int(width(work)*.103),px(124),px(184)),int(height(work)*.205));
     }
-    int lane() const{return min(thumb()+px(40),max(1,width(work)/4));}
+    int lane() const{return min(thumb()+px(56),max(1,width(work)/4));}
     int capacity(Sides sides=Left) const{
         int cap=clamp((height(work)-px(20))/(thumb()*73/100+px(38)),2,6);
         return sides==Both?min(cap,4):cap;
@@ -127,6 +127,47 @@ struct Options {
     int duration(int normal) const{return MulDiv(normal,100,snapSpeed(speed));}
     wstring path;
     bool first=true;
+    // Executable names the user keeps out of the stage (lower-case, no path).
+    vector<wstring> ignore;
+    static wstring trimCopy(wstring s){
+        size_t a=0,b=s.size();
+        while(a<b&&(s[a]==L' '||s[a]==L'\t'||s[a]==L'\r'||s[a]==L'\n'))++a;
+        while(b>a&&(s[b-1]==L' '||s[b-1]==L'\t'||s[b-1]==L'\r'||s[b-1]==L'\n'))--b;
+        s.resize(b-a);if(a)s.erase(0,a);return s;
+    }
+    static wstring appName(wstring s){
+        auto hash=s.find(L'#');if(hash!=wstring::npos)s.resize(hash);
+        auto cut=s.find_last_of(L"\\/");if(cut!=wstring::npos)s.erase(0,cut+1);
+        return trimCopy(std::move(s));
+    }
+    static vector<wstring> splitApps(const wstring& text){
+        vector<wstring> out;wstring cur;
+        auto flush=[&](){
+            auto name=appName(cur);cur.clear();
+            if(name.empty())return;
+            CharLowerBuffW(name.data(),DWORD(name.size()));
+            for(auto& e:out)if(e==name)return;
+            out.push_back(name);
+        };
+        for(wchar_t ch:text){
+            if(ch==L';'||ch==L','||ch==L'\r'||ch==L'\n'||ch==L'\t'||ch==L' ')flush();
+            else cur+=ch;
+        }
+        flush();
+        return out;
+    }
+    bool ignores(const wstring& app) const{
+        if(ignore.empty())return false;
+        auto name=appName(app);
+        if(name.empty())return false;
+        CharLowerBuffW(name.data(),DWORD(name.size()));
+        for(auto& e:ignore){
+            if(_wcsicmp(e.c_str(),name.c_str())==0)return true;
+            if(name.size()>4&&name.compare(name.size()-4,4,L".exe")==0&&
+               _wcsicmp(e.c_str(),name.substr(0,name.size()-4).c_str())==0)return true;
+        }
+        return false;
+    }
     bool *option(int i) {
         switch(i){
         case 1:return &recent;case 2:return &fit;case 3:return &together;
@@ -152,6 +193,11 @@ struct Options {
         pinch=GetPrivateProfileInt(L"Stage",L"Pinch",1,path.c_str())!=0;
         speed=int(GetPrivateProfileInt(L"Stage",L"Speed",100,path.c_str()));
         speed=speed>=speedMin&&speed<=speedMax?snapSpeed(speed):100;
+        {
+            wchar_t buf[4096]{};
+            GetPrivateProfileString(L"Stage",L"Ignore",L"",buf,4096,path.c_str());
+            ignore=splitApps(buf);
+        }
     }
     static const wchar_t *key(int i){
         static const wchar_t *keys[]={L"",L"Recent",L"Center",L"GroupApp",L"Desktop",L"Animation"};
@@ -166,6 +212,10 @@ struct Options {
         WritePrivateProfileString(L"Stage",L"OuterNear",outerNear?L"1":L"0",path.c_str());
         WritePrivateProfileString(L"Stage",L"Glass",glass?L"1":L"0",path.c_str());
         WritePrivateProfileString(L"Stage",L"Pinch",pinch?L"1":L"0",path.c_str());
+        {
+            wstring list;for(auto& e:ignore){if(!list.empty())list+=L';';list+=e;}
+            WritePrivateProfileString(L"Stage",L"Ignore",list.c_str(),path.c_str());
+        }
     }
 };
 // Top-down, premultiplied BGRA store. Retained only while a frame is being painted.

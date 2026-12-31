@@ -88,6 +88,14 @@ struct Model {
         // vacant slot. Pinned groups always retain their own edge.
         auto prior=get(focus);
         if(i&&prior&&i->group!=active&&i->side&&!prior->pinned)assign(active,i->side);
+        // A click on a card replaces that slot: the outgoing group inherits the
+        // clicked card's recency, so the other cards in the strip keep their
+        // positions instead of all shifting down. This has to work in the
+        // single-side layout too, where items carry no side value.
+        if(i&&prior&&active&&prior->group&&i->group!=active&&prior->group!=i->group){
+            uint64_t slot=i->when;
+            for(auto& it:items)if(it.group==prior->group&&it.when>=slot)it.when=slot;
+        }
         active=i?i->group:0;focus=i?i->hwnd:nullptr;
         if(i)i->when=++clock;
     }

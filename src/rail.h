@@ -50,7 +50,7 @@ struct Page {
             int a=int(lround(u0*native.cx)),b=int(lround(u1*native.cx));
             int pad=max(0,int(std::floor(min(p.at(u0,0).Y,p.at(u1,0).Y))));
             DWM_THUMBNAIL_PROPERTIES props{};
-            props.dwFlags=DWM_TNP_VISIBLE|DWM_TNP_RECTDESTINATION|DWM_TNP_OPACITY|DWM_TNP_SOURCECLIENTAREAONLY;
+            props.dwFlags=DWM_TNP_VISIBLE|DWM_TNP_RECTDESTINATION|DWM_TNP_OPACITY;
             if(count>1)props.dwFlags|=DWM_TNP_RECTSOURCE;
             props.fVisible=TRUE;props.opacity=255;
             props.rcSource=rect(a,0,max(b-a,1),native.cy);
@@ -132,6 +132,7 @@ struct Card {
     vector<HWND> windows;
     vector<Icon> icons;
     vector<double> aspects;
+    vector<int> extW,extH;
     wstring caption;
     Page pages[3];
     int left=0,top=0,targetY=0,baseY=0,baseX=0,cw=0,ch=0;
@@ -263,69 +264,63 @@ struct Card {
     int px(int n)const{return screen.px(n);}
     static void decorate(gp::Graphics& g,const PageShape& page,int layer,Sides edge,
                          int dpi,float focus,bool glass=false){
+        (void)layer;
+        (void)edge;
         auto save=g.Save();g.TranslateTransform(float(page.box.left),float(page.box.top));
         gp::GraphicsPath outline;
         auto& proj=page.project;proj.path(outline,page.radius);
         float unit=dpi/96.f;
-        float toward=edge==Left?-1.f:1.f;
         auto stroke=[&](DWORD color,float width){
             gp::Pen p(gp::Color(color),width);p.SetLineJoin(gp::LineJoinRound);
             g.DrawPath(&p,&outline);
         };
-        // The contact shadow is tight where pages overlap and diffuses beyond
-        // the outer silhouette. All decoration follows the projected outline.
-        auto shadow=g.Save();
-        g.TranslateTransform(toward*1.6f*unit,(3.5f+focus*1.4f)*unit);
-        for(int n=7;n>=1;n--){
-            BYTE a=BYTE(4+(7-n)*(layer?4:3));
-            stroke((DWORD(a)<<24)|0x0005122c,(3.3f*n+focus*n*.35f)*unit);
+        // Soft edge shadow, slightly deeper than before. It is painted outside
+        // the card only (the interior is cleared right after).
+        {
+            static const float widths[]={13.f,8.f,4.f};
+            static const DWORD alphas[]={0x0e,0x18,0x26};
+            for(int i=0;i<3;i++){
+                auto shape=outline.Clone();
+                gp::Pen pen(gp::Color((alphas[i]<<24)|0x000000),widths[i]*unit);
+                pen.SetLineJoin(gp::LineJoinRound);
+                shape->Widen(&pen);
+                gp::SolidBrush brush(gp::Color((alphas[i]<<24)|0x000000));
+                g.FillPath(&brush,shape);
+                delete shape;
+            }
         }
-        g.Restore(shadow);
-        float thick=(1-focus)*unit;
-        if(thick>.05f){
-            auto bevel=g.Save();g.TranslateTransform(-1.8f*toward*thick,1.2f*thick);
-            stroke(0x8820334e,2.4f*unit);
-            g.TranslateTransform(.75f*toward*thick,-.65f*thick);
-            stroke(0xb0a7b5cd,1.6f*unit);
-            g.Restore(bevel);
-        }
-        // Alpha inside is just enough for hit testing. The small lateral tint
-        // gives the side facing away from the viewer a little more depth.
+        // Nearly transparent interior, kept only so the card receives clicks.
         g.SetCompositingMode(gp::CompositingModeSourceCopy);
-        int shade=int((1-focus)*42)+layer*21+1;
-        gp::Color dark(BYTE(shade),6,14,36),light(BYTE(1+layer*10),15,20,41);
-        gp::LinearGradientBrush tint(gp::PointF(0,0),gp::PointF(proj.w,0),
-                                     edge==Left?light:dark,edge==Left?dark:light);
-        tint.SetWrapMode(gp::WrapModeTileFlipX);
-        g.FillPath(&tint,&outline);
+        gp::SolidBrush tint(gp::Color(1,0,0,0));g.FillPath(&tint,&outline);
         g.SetCompositingMode(gp::CompositingModeSourceOver);
-        stroke((DWORD(123+int(106*focus))<<24)|0x00ffffff,max(1.f,(.85f+.5f*focus)*unit));
         if(glass){
-            gp::LinearGradientBrush reflection(gp::PointF(0,0),gp::PointF(proj.w*.32f,proj.h),
-                gp::Color(0x42ffffff),gp::Color(0x0537a6ff));
-            gp::Color colors[]={gp::Color(0x49ffffff),gp::Color(0x0dffffff),gp::Color(0x00ffffff),gp::Color(0x1668bbff)};
-            float stops[]={0,.22f,.47f,1};
-            reflection.SetInterpolationColors(colors,stops,4);reflection.SetWrapMode(gp::WrapModeTileFlipXY);
+            // Soft top sheen inside the card only. A gradient along the border
+            // read as a blurry glow, so the edge itself stays crisp below.
+            gp::LinearGradientBrush reflection(gp::PointF(0,0),gp::PointF(proj.w*.35f,proj.h),
+                gp::Color(0x10ffffff),gp::Color(0x00000000));
             g.FillPath(&reflection,&outline);
-            stroke(0x3cc7e8ff,3.8f*unit);
-            gp::LinearGradientBrush rim(gp::PointF(0,0),gp::PointF(proj.w*.54f,proj.h),
-                gp::Color(0xffffffff),gp::Color(0xc8def3ff));
-            gp::Color glints[]={gp::Color(0xffffffff),gp::Color(0x48ffffff),gp::Color(0xf8ecffff)};
-            float pos[]={0,.51f,1.f};rim.SetInterpolationColors(glints,pos,3);
-            gp::Pen edgeLight(&rim,1.45f*unit);g.DrawPath(&edgeLight,&outline);
         }
+        // Opaque wrap-around edge: the DWM thumbnail underneath is clipped by
+        // DirectComposition without anti-aliasing, so the solid light ring
+        // covers that stair-stepped clip edge (both sides) and its own outer
+        // edge is anti-aliased by GDI+.
+        stroke(focus>.02f?0xffffffff:0xffeceef2,max(1.5f,2.8f*unit));
         g.Restore(save);
     }
     void render(){
         int avail=min(screen.thumb(),screen.lane()-px(34));
         avail=max(px(44),avail);
+        // A window covering the monitor gets the full lane width; smaller
+        // windows get proportionally smaller cards.
+        double scale=double(avail)/double(max(1,width(screen.work)));
         for(int k=decks-1;k>=0;k--){
-            auto geometry=pageShape(cw,ch,avail,screen.dpi,decks,k,aspects[k],side,depth,open,outerNear);
+            auto geometry=pageShape(cw,ch,avail,screen.dpi,decks,k,aspects[k],side,depth,open,outerNear,
+                k>=0&&k<int(extW.size())?extW[k]:0,k>=0&&k<int(extH.size())?extH[k]:0,scale);
             pages[k].configure(device,owner,this,windows[k],geometry,k);
         }
         for(int k=decks;k<3;k++)pages[k].release();
         Surface s(cw,ch);if(!s.pixels)return;
-        int size=clamp(avail/4,px(22),px(35)),space=int(size*.9);
+        int size=clamp(height(pages[0].box)*3/10,px(20),px(35)),space=int(size*.9);
         int count=min(int(icons.size()),3);
         auto b=pages[0].box;
         int span=size+(count-1)*space;
@@ -339,13 +334,15 @@ struct Card {
             gp::Graphics g(&bmp);g.SetSmoothingMode(gp::SmoothingModeAntiAlias);
             g.Clear(0);
             for(int k=decks-1;k>=0;k--)decorate(g,pages[k].shape,k,outerNear?side:otherSide(side),screen.dpi,open,glass);
+            // App icon badge at the lower left, macOS-like squircle with the
+            // Windows 11 8 px corner radius so it stays consistent with the card.
+            float radius=min(8.f*screen.dpi/96.f,size*.30f);
             for(int j=0;j<count;j++){
                 int x=ix+j*space;
-                for(int d=3;d>=0;d--)rounded(g,x-d,iy+px(2)-d,size+d*2,size+d*2,size*.29f,0x17041123);
-                rounded(g,x,iy,size,size,size*.24f,0xf9ffffff);
+                rounded(g,x,iy,size,size,radius,0xfbfbfbff);
             }
         }
-        int inset=max(1,size/13);
+        int inset=max(1,size/18);
         for(int k=0;k<count;k++)iconOn(s,icons[k].get(),ix+k*space+inset,iy+inset,size-inset*2);
         s.present(overlay,left,top);
         move(left,top,true);
@@ -384,9 +381,11 @@ struct Card {
                 Sides newSide,const Options& opts){
         if(press||group.empty())return;
         vector<HWND> ids;vector<double> ratios;
+        vector<int> ws,hs;
         vector<Icon> badges;vector<wstring> names;
         for(auto i:group){
             ids.push_back(i->hwnd);
+            ws.push_back(width(i->last));hs.push_back(height(i->last));
             double ratio=double(width(i->last))/max(1,height(i->last));
             ratios.push_back(clamp(ratio,.55,2.6));
             if(std::find(names.begin(),names.end(),i->app)==names.end()){
@@ -403,19 +402,27 @@ struct Card {
         if(group[0]->previewOnly)nextTitle=L"仅预览  ·  "+nextTitle;
         if(group.size()>1)nextTitle+=L"   ·   "+std::to_wstring(group.size())+L" 个窗口";
         if(caption!=nextTitle){hideTip();caption=std::move(nextTitle);SetWindowText(overlay,caption.c_str());}
-        bool newAnchor=!shown||side!=newSide||sides!=opts.sides;
-        bool dirty=newAnchor||windows!=ids||ratios!=aspects||screen.dpi!=frame.dpi||glass!=opts.glass||
+        // Cards appear directly at their slot. The former slide-in entrance
+        // replayed whenever a switch rebuilt a card (and for all cards after a
+        // cover/reveal), which read as a reload animation; drop it entirely.
+        bool newAnchor=false;
+        bool dirty=newAnchor||windows!=ids||ratios!=aspects||ws!=extW||hs!=extH||screen.dpi!=frame.dpi||glass!=opts.glass||
                    screen.thumb()!=frame.thumb()||screen.lane()!=frame.lane()||
                    screen.pitch(sides)!=frame.pitch(opts.sides)||icons!=badges||depth!=opts.depth||outerNear!=opts.outerNear;
         side=newSide;sides=opts.sides;depth=opts.depth;
         outerNear=opts.outerNear;glass=opts.glass;
         duration=opts.duration(175);
         screen=frame;motion=animated;windows=std::move(ids);icons=std::move(badges);aspects=std::move(ratios);
+        extW=std::move(ws);extH=std::move(hs);
         decks=min(3,int(windows.size()));
         cw=screen.lane();ch=screen.pitch(sides);
         int x=side==Left?screen.work.left:screen.work.right-cw;
-        bool relocate=newAnchor||baseY!=y||baseX!=x;
+        // A card rebuilt because the edge covered it and it is now revealed
+        // just appears at its slot instead of replaying the slide-in entrance.
+        bool snap=!shown;
+        bool relocate=newAnchor||(!snap&&(baseY!=y||baseX!=x));
         baseX=x;baseY=y;
+        if(snap){left=baseX;top=y;}
         if(newAnchor){
             KillTimer(overlay,1);hover=false;open=0;top=y;
             int travel=(side==Left?-1:1)*screen.thumb()*2/3;
@@ -425,14 +432,32 @@ struct Card {
             left=baseX+(motion?travel:0);
         }
         if(dirty){hideTip();render();}
-        if(relocate||!animated)glide();
+        if(relocate||(!animated&&!snap))glide();
         shown=true;
     }
     void enter(){
+        if(closing)return;
         KillTimer(overlay,3);
         if(!hover&&shown){hover=true;glide();SetTimer(overlay,2,440,nullptr);}
     }
+    // Retiring card: slide out toward its screen edge before being destroyed.
+    bool closing=false;
+    int closeStart=0,closeX=0;
+    void beginClose(){
+        if(closing)return;
+        closing=true;closeStart=GetTickCount64();closeX=left;
+        KillTimer(overlay,1);KillTimer(overlay,2);hideTip();
+    }
+    bool stepClose(){
+        double t=min(1.,double(GetTickCount64()-closeStart)/160.);
+        double a=1.-(1.-t)*(1.-t)*(1.-t);
+        int dest=side==Left?baseX-cw-40:baseX+cw+40;
+        left=int(lround(closeX+(dest-closeX)*a));
+        move(left,top);
+        return t<1.;
+    }
     void leave(){
+        if(closing)return;
         if(hover){hideTip();hover=false;glide();}
     }
     void dragMove(){
@@ -465,6 +490,8 @@ struct Rail {
     HWND owner{},edge[2]{};
     PerspectiveDevice device;
     vector<std::unique_ptr<Card>> cards;
+    vector<std::unique_ptr<Card>> closing;
+    bool animate=true;
     int offset[2]{};
     Sides revealed=0;
     static LRESULT CALLBACK edgeProc(HWND w,UINT msg,WPARAM wp,LPARAM lp){
@@ -486,14 +513,25 @@ struct Rail {
         }
     }
     bool busy() const{for(auto& c:cards)if(c->press)return true;return false;}
+    bool closingBusy() const{return !closing.empty();}
+    void stepClosing(){
+        for(auto it=closing.begin();it!=closing.end();){
+            if((*it)->stepClose())++it;else it=closing.erase(it);
+        }
+    }
+    void retire(std::unique_ptr<Card> c,bool motion){
+        if(!c)return;
+        if(motion){c->beginClose();closing.push_back(std::move(c));}
+    }
     void rewind(){offset[0]=offset[1]=0;}
     void hide(){
-        cards.clear();
+        cards.clear();closing.clear();
         for(auto w:edge)if(w)ShowWindow(w,SW_HIDE);
         device.reset();rewind();revealed=0;
     }
     void display(Model& m,const Screen& s,bool motion,Sides hidden,const Options& options){
         if(busy())return;
+        animate=motion;
         auto lists=m.partition(options.sides);
         if(lists[0].empty()&&lists[1].empty()){hide();return;}
         revealed&=options.sides&hidden;
@@ -522,6 +560,14 @@ struct Rail {
                 c->update(s,m.group(key),y+k*pitch,motion,side,options);
                 now.push_back(std::move(c));
             }
+        }
+        // Cards that dropped out because their side is covered slide out toward
+        // the edge. A card removed by switching (group became active) just
+        // disappears — clicking a card must not play the retire animation.
+        Sides hiddenNow=hidden&~revealed;
+        for(auto& old:cards)if(old){
+            bool covered=old->side&&(hiddenNow&old->side);
+            if(covered)retire(std::move(old),motion);
         }
         cards=std::move(now);
         if(cards.empty())device.reset();
@@ -604,5 +650,94 @@ struct Flight {
             clear();return false;
         }
         return true;
+    }
+};
+
+// On an explicit switch, the clicked card grows into the window it activates.
+// A temporary DWM view performs the scaling; the real window appears at the end.
+struct Grow {
+    HWND view{},source{};
+    HTHUMBNAIL thumb{};
+    PerspectiveDevice device;
+    SharedPage projected;
+    Sides side=Left;
+    bool outerNear=true;
+    float angle=0,radius=0;
+    int duration=260;
+    ULONGLONG started=0;
+    RECT origin{},dest{};
+    static constexpr auto type=L"StageLite.TransitionIn";
+    void clear(){
+        if(thumb&&!projected.thumb)DwmUnregisterThumbnail(thumb);
+        projected.clear();device.reset();
+        thumb=nullptr;source=nullptr;
+        if(view)DestroyWindow(view);
+        view=nullptr;
+    }
+    ~Grow(){clear();}
+    bool paint(double t){
+        auto lerp=[&](int a,int b){return int(lround(a+(b-a)*t));};
+        int x=lerp(origin.left,dest.left),y=lerp(origin.top,dest.top);
+        int w=max(1,lerp(width(origin),width(dest))),h=max(1,lerp(height(origin),height(dest)));
+        if(!SetWindowPos(view,HWND_TOPMOST,x,y,w,h,SWP_NOACTIVATE|SWP_NOOWNERZORDER|SWP_NOCOPYBITS))return false;
+        float e=float(clamp(t,0.,1.));
+        if(projected.thumb){
+            Projection intermediate(float(w),float(h),side,angle*(1.f-e),outerNear);
+            if(!projected.fit(device,intermediate,radius*(1.f-e)))return false;
+        }else{
+            DWM_THUMBNAIL_PROPERTIES p{};
+            p.dwFlags=DWM_TNP_VISIBLE|DWM_TNP_RECTDESTINATION|DWM_TNP_OPACITY;
+            p.fVisible=TRUE;p.opacity=255;p.rcDestination=rect(0,0,w,h);
+            if(FAILED(DwmUpdateThumbnailProperties(thumb,&p)))return false;
+        }
+        if(!IsWindowVisible(view))ShowWindow(view,SW_SHOWNOACTIVATE);
+        return true;
+    }
+    bool begin(Rail& rail,HWND target,RECT start,RECT end,int srcW,int srcH,
+               Sides side_,float angle_,float radius_,bool outerNear_,const Options& options){
+        clear();
+        duration=options.duration(260);
+        if(!target||!IsWindow(target)||GetSystemMetrics(SM_REMOTESESSION)||
+           width(start)<=0||height(start)<=0||int64_t(width(start))*height(start)>4000000)return false;
+        source=target;origin=start;dest=end;side=side_;angle=angle_;radius=radius_;outerNear=outerNear_;
+        auto create=[&](DWORD extra){
+            view=CreateWindowEx(floating|WS_EX_TRANSPARENT|extra,type,L"",WS_POPUP,start.left,start.top,
+                    width(start),height(start),rail.owner,nullptr,module,nullptr);
+            if(view){
+                excludeFromPeek(view);
+                int rr=2;
+                DwmSetWindowAttribute(view,DWMWA_WINDOW_CORNER_PREFERENCE,&rr,sizeof rr);
+            }
+        };
+        device=rail.device;
+        bool attempt=device.ready()&&srcW>0&&srcH>0;
+        create(attempt?WS_EX_NOREDIRECTIONBITMAP:0);
+        if(!view){clear();return false;}
+        if(attempt){
+            // Size the shared thumbnail texture for the final window, not the
+            // small card, so growing never upscales a low-resolution capture
+            // (which looked blurry right before the real window appeared).
+            PageShape first{rect(0,0,width(end),height(end)),
+                Projection(float(width(end)),float(height(end)),side,angle,outerNear),radius};
+            if(projected.init(device,view,source,srcW,srcH,first))thumb=projected.thumb;
+            else{
+                projected.clear();device.reset();
+                DestroyWindow(view);view=nullptr;
+                create(0);
+                if(!view){clear();return false;}
+            }
+        }
+        if(!thumb&&FAILED(DwmRegisterThumbnail(view,source,&thumb))){clear();return false;}
+        if(paint(0)){started=GetTickCount64();return true;}
+        clear();return false;
+    }
+    bool step(){
+        if(!thumb||!IsWindow(source))return false;
+        double t=double(GetTickCount64()-started)/duration;
+        if(t>=1.){paint(1.);return false;}
+        return paint(1.-(1.-t)*(1.-t)*(1.-t));
+    }
+    void fade(float a){
+        if(projected.thumb)projected.opacity(device,a);
     }
 };

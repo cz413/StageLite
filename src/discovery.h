@@ -5,7 +5,7 @@
 // persist captions, process paths, window IDs or user choices about a window.
 enum class WindowStatus {
     Ready, Custom, Tool, Owned, Dialog, System, Unavailable, Hidden, Secondary,
-    Protected, Access, Elevated, Small, Fullscreen, Topmost, Inactive, Busy
+    Protected, Access, Elevated, Small, Fullscreen, Topmost, Inactive, Busy, Excluded
 };
 struct WindowCheck {
     WindowStatus status=WindowStatus::Unavailable;
@@ -37,6 +37,7 @@ inline const wchar_t* statusText(WindowStatus state){
     case WindowStatus::Topmost:return L"已置顶，请先取消置顶";
     case WindowStatus::Inactive:return L"不可激活的辅助窗口";
     case WindowStatus::Busy:return L"窗口暂不可用，请先完成弹窗操作";
+    case WindowStatus::Excluded:return L"已在“不参与台前调度的应用”中排除";
     default:return L"找不到这个窗口，请重新检查";
     }
 }
@@ -135,9 +136,24 @@ inline bool shellDesktop(HWND w){
     return w==GetShellWindow() || name==L"Progman" || name==L"WorkerW";
 }
 inline bool coversDisplay(HWND w,const Screen& s){
-    if(!w||!IsWindowVisible(w)||IsIconic(w)||IsZoomed(w)||shellDesktop(w))return false;
-    auto r=bounds(w);auto a=s.full;
-    return r.left<=a.left && r.top<=a.top && r.right>=a.right && r.bottom>=a.bottom;
+    if(!w||!IsWindowVisible(w)||IsZoomed(w)||shellDesktop(w))return false;
+    // A borderless-fullscreen window (a game minimized by Alt+Tab) keeps the
+    // full-monitor rect as its normal placement. Treat it as fullscreen there
+    // too, so StageLite never fits or parks it back at a smaller size.
+    auto r=IsIconic(w)?s.toScreen(placement(w).rcNormalPosition):bounds(w);
+    auto a=s.full;
+    if(r.left<=a.left && r.top<=a.top && r.right>=a.right && r.bottom>=a.bottom)return true;
+    // Frameless games such as VALORANT can sit a line or two inside the
+    // monitor edge (its normal rect is often (-16,16)-(1904,1095)). Refitting
+    // those leaves the game visibly short of fullscreen, so a frameless popup
+    // that covers almost the whole monitor is still treated as fullscreen.
+    auto style=GetWindowLongPtr(w,GWL_STYLE);
+    if((style&WS_POPUP)&&!(style&WS_THICKFRAME)){
+        int tol=s.px(24);
+        if(r.left<=a.left+tol && r.top<=a.top+tol && r.right>=a.right-tol && r.bottom>=a.bottom-tol)
+            return true;
+    }
+    return false;
 }
 inline bool possibleMain(HWND w){
     if(!w||GetAncestor(w,GA_ROOT)!=w)return false;

@@ -197,6 +197,17 @@ void gesturePolicy(){
           m.items[3].dismissed&&m.items.size()==4,"a mixed stack retains every other app and all window records");
     m.returnApp(m.items[3]);
     check(m.group(key).size()==3,"restoring a removed app brings back its grouped windows");
+    Model strip;
+    for(int k=1;k<=4;k++){
+        Item i;i.hwnd=(HWND)intptr_t(k);strip.add(i,false);
+    }
+    strip.select(&strip.items[0]);
+    auto before=strip.recent();
+    Group leaving=strip.active;
+    strip.select(strip.group(before[1]).front());
+    auto after=strip.recent();
+    check(before.size()==3&&after.size()==3&&after[0]==before[0]&&after[1]==leaving&&after[2]==before[2],
+          "clicking a card replaces its slot instead of shifting the strip");
 }
 void updatePolicy(){
     using namespace updates;
@@ -277,7 +288,7 @@ void policy(){
     panel.checking=panel.admin=true;
     check(panel.hit(303,480)<0&&panel.hit(304,550)<0,"busy and already-elevated buttons do not submit twice");
     panel.general=false;panel.checking=panel.admin=false;
-    check(opts.sides==Both&&tiltAngle(opts.depth)==40,"new defaults use both edges at 40 degrees");
+    check(opts.sides==Both&&tiltAngle(opts.depth)==24,"new defaults use both edges at 24 degrees");
     bool hit=true;
     for(int i=0;i<3;i++){
         int x=176+60*i;
@@ -342,6 +353,10 @@ void policy(){
     WritePrivateProfileString(L"Stage",L"Sides",L"9",loaded.path.c_str());
     WritePrivateProfileString(L"Stage",L"Depth",L"0",loaded.path.c_str());loaded.readFile();
     check(loaded.sides==Both&&loaded.depth==2&&loaded.first,"missing or invalid settings migrate safely");
+    Options skip;skip.ignore=Options::splitApps(L"VALORANT.exe; chrome , obs64");
+    check(skip.ignore.size()==3&&skip.ignores(L"c:\\games\\VALORANT.exe")&&
+          skip.ignores(L"c:\\x\\chrome.exe")&&skip.ignores(L"c:\\y\\obs64.exe#42")&&
+          !skip.ignores(L"c:\\z\\other.exe"),"opt-out app names match case-insensitively");
     Model m;
     for(int k=1;k<=4;k++){
         Item i;i.hwnd=(HWND)intptr_t(k);i.app=k<=2?L"test":k==3?L"notes":L"editor";
@@ -415,7 +430,7 @@ void testRails(Manager& app,HWND* f){
     HWND transferItem=nullptr;
     for(auto& c:rail.cards){
         auto& pr=c->pages[0].shape.project;
-        directions&=c->side==Left?pr.d0<pr.d1:pr.d1<pr.d0;
+        directions&=c->side==Left?pr.shear>0:pr.shear<0;
         POINT l{s.work.left+1,s.work.top+250},r{s.work.right-2,s.work.top+250};
         POINT mid{(s.work.right+s.work.left)/2,(s.work.bottom+s.work.top)/2};
         gesture&=c->actionAt(mid,true,false)==MSG_JOIN&&c->actionAt(mid,false,true)==MSG_JOIN&&
@@ -429,7 +444,7 @@ void testRails(Manager& app,HWND* f){
     bool inside=!rail.cards.empty();
     for(auto& c:rail.cards){
         const auto& p=c->pages[0].shape.project;
-        inside&=c->side==Left?p.d0>p.d1:p.d0<p.d1;
+        inside&=c->side==Left?p.shear<0:p.shear>0;
     }
     check(inside&&anchored(),"invert direction without moving to a different edge");
     toggle(DIRECTION_FIRST);
@@ -449,20 +464,21 @@ void testRails(Manager& app,HWND* f){
         bool rotated=true;
         for(auto& c:rail.cards){
             auto pr=c->pages[0].shape.project;
-            float k=Projection::depth(float(tiltAngle(setting+1)));
-            rotated&=std::abs(max(pr.d0,pr.d1)-(1+k)/(1-k))<.001f;
+            float expected=.33f*std::sin(float(tiltAngle(setting+1))*Projection::rad);
+            rotated&=std::abs(std::abs(pr.shear)-expected)<.001f;
         }
         check(rotated&&anchored(),"angle control updates perspective without changing edge");
     }
     if(!rail.cards.empty()){
         auto key=rail.cards.back()->key;
+        float restShear=rail.cards.back()->pages[0].shape.project.shear;
         rail.cards.back()->enter();pump(230);
         auto c=cardFor(rail,key);
-        check(c&&c->open==1.f&&c->pages[0].shape.project.d0==1&&c->pages[0].shape.project.d1==1,
-              "hover rotates selected thumbnail to front");
+        check(c&&c->open==1.f&&std::abs(c->pages[0].shape.project.shear-restShear)<.001f,
+              "hover enlarges without changing the tilt");
         if(c)c->leave();
         pump(250);c=cardFor(rail,key);
-        check(c&&c->open==0.f&&anchored(),"leave returns thumbnail to 3D");
+        check(c&&c->open==0.f&&anchored(),"leave settles the thumbnail back");
     }
     toggle(1);
     check(IsWindowVisible(rail.edge[0])&&IsWindowVisible(rail.edge[1])&&rail.cards.empty(),

@@ -12,8 +12,21 @@ inline bool elevated(){return integrity(GetCurrentProcess())>=SECURITY_MANDATORY
 inline bool sameExecutable(HANDLE process){
     wstring path(32768,0),ours=Startup::executable();
     DWORD n=DWORD(path.size());
-    return !ours.empty()&&QueryFullProcessImageName(process,0,path.data(),&n)&&
-           !_wcsicmp(ours.c_str(),path.c_str());
+    if(ours.empty()||!QueryFullProcessImageName(process,0,path.data(),&n))return false;
+    path.resize(n);
+    // Deploying while an instance is running renames the image to *.prev.
+    // That renamed image is still the same program, so strip the backup suffix
+    // before comparing; otherwise an elevated takeover/restart is refused.
+    auto base=[](wstring s){
+        for(auto suffix:{L".prev",L".old",L".bak"}){
+            size_t len=wcslen(suffix);
+            if(s.size()>len&&!_wcsicmp(s.c_str()+s.size()-len,suffix)){
+                s.resize(s.size()-len);break;
+            }
+        }
+        return s;
+    };
+    return !_wcsicmp(base(std::move(ours)).c_str(),base(std::move(path)).c_str());
 }
 inline wstring adminArgs(DWORD pid){return L"--admin-session="+std::to_wstring(pid);}
 inline void offerAdmin(HWND owner){
@@ -68,17 +81,23 @@ struct Single {
         DWORD pid=pidOf(old);
         auto major=ask(old,Version);
         bool restart=args&&adminArgs(pid)==args&&elevated();
-        if(!restart&&(major>2||(major==2&&ask(old,Revision)>=revision))){
+        HANDLE process=OpenProcess(SYNCHRONIZE|PROCESS_QUERY_INFORMATION|PROCESS_QUERY_LIMITED_INFORMATION,FALSE,pid);
+        // A freshly started elevated copy replaces a running non-elevated one.
+        // This keeps an elevation script or the logon task reliable even when
+        // an ordinary instance is already running.
+        bool takeover=elevated()&&process&&sameExecutable(process)&&
+                      integrity(process)==SECURITY_MANDATORY_MEDIUM_RID;
+        if(!restart&&!takeover&&(major>2||(major==2&&ask(old,Revision)>=revision))){
+            if(process)CloseHandle(process);
             AllowSetForegroundWindow(pid);PostMessage(old,showPanel,0,0);return false;
         }
-        HANDLE process=OpenProcess(SYNCHRONIZE|PROCESS_QUERY_LIMITED_INFORMATION,FALSE,pid);
         wstring requested=L"--upgrade="+std::to_wstring(pid);
         if(restart&&(!process||!sameExecutable(process)||integrity(process)!=SECURITY_MANDATORY_MEDIUM_RID)){
             if(process)CloseHandle(process);
             MessageBox(nullptr,L"未能确认原来的轻台进程。请先退出旧实例，再手动以管理员身份运行。",brand,MB_ICONWARNING);
             return false;
         }
-        bool accepted=restart||(process&&args&&requested==args&&knownPrevious(process));
+        bool accepted=restart||takeover||(process&&args&&requested==args&&knownPrevious(process));
         if(!accepted&&process){
             accepted=MessageBox(nullptr,
                 L"检测到旧版轻台正在运行。切换时会还原窗口并清空这次的临时分组，其他应用会保持打开。\n\n现在切换到新版吗？",

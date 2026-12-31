@@ -23,8 +23,10 @@ inline Icon iconFor(HWND w,const wstring& path){
 struct Desktop {
     Screen screen;
     Model model;
+    const Options* opts=nullptr;   // for the user's opt-out app list
     bool suspended=false;
     bool inMove=false;
+    bool ignored(const wstring& app)const{return opts&&opts->ignores(app);}
     bool permitted(HWND w)const{
 #ifdef STAGELITE_QA
         return fixturePid!=0&&pidOf(w)==fixturePid;
@@ -61,6 +63,7 @@ struct Desktop {
         if(c.status==WindowStatus::Ready||details){
             auto access=identify(w,c);
             if(access!=WindowStatus::Ready)c.status=access;
+            if(ignored(c.app)){c.status=WindowStatus::Excluded;c.previewOnly=false;}
             if((c.allowed(true)||c.previewOnly)&&(!IsWindowEnabled(w)||IsHungAppWindow(w))){
                 c.status=WindowStatus::Busy;c.previewOnly=false;
             }
@@ -128,6 +131,16 @@ struct Desktop {
             }
             i.available=!cloaked(i.hwnd);
             if(!i.available)return false;
+            // Fullscreen apps and the user's opt-out list stay out of the
+            // stage entirely: no card, no parking and no refitting.
+            if(coversDisplay(i.hwnd,screen)){
+                if(i.parked)restore(i,false);
+                return true;
+            }
+            if(ignored(i.app)){
+                if(i.parked||i.changed)restore(i,true);
+                return true;
+            }
             if(!retain(i)){
                 if(i.parked)restore(i,false);
                 return true;
@@ -179,20 +192,52 @@ struct Desktop {
     }
     void position(Item& i,RECT target){
         if(i.previewOnly||!i.valid()||!IsWindowEnabled(i.hwnd)||IsHungAppWindow(i.hwnd))return;
+        if(coversDisplay(i.hwnd,screen))return;   // never resize a fullscreen window
         auto p=placement(i.hwnd);
-        p.flags=WPF_ASYNCWINDOWPLACEMENT;p.showCmd=SW_SHOWNOACTIVATE;
+        p.flags=0;p.showCmd=SW_SHOWNOACTIVATE;
         p.rcNormalPosition=screen.toWork(target);
         if(SetWindowPlacement(i.hwnd,&p)){
             i.changed=true;i.parked=false;i.last=target;i.maximized=false;
         }
+    }
+    RECT fittedTarget(Item& i,const Options& options,int depth){
+        // Geometry reveal() will choose for this window, without moving it.
+        if(!(options.fit&&!i.fitted))return i.last;
+        bool sizable=(GetWindowLongPtr(i.hwnd,GWL_STYLE)&WS_THICKFRAME)!=0;
+        bool autoMax=(i.autoMax||i.maximized)&&sizable;
+        auto area=screen.area(options.recent,options.sides);
+        return centered(i.last,area,autoMax,sizable,screen.px(depth*18));
     }
     void reveal(Item& i,Options& options,int depth,bool explicitPick,POINT* drop=nullptr){
         HWND w=i.hwnd;
         if(i.previewOnly||!i.valid()||!IsWindowVisible(w))return;
         bool minimized=IsIconic(w);
         if(minimized&&!i.parked&&!explicitPick)return;
+        if(coversDisplay(w,screen)){
+            // Borderless fullscreen (e.g. a game): only bring it back, never
+            // fit, move or shrink it, otherwise it loses fullscreen. If an
+            // earlier refit left its stored normal rect short of the monitor,
+            // put the placement back to the full monitor so it really fills
+            // the screen instead of leaving a strip uncovered.
+            if(minimized||i.parked){
+                auto p=placement(w);
+                auto r=screen.toScreen(p.rcNormalPosition);
+                auto f=screen.full;
+                if(r.left<=f.left&&r.top<=f.top&&r.right>=f.right&&r.bottom>=f.bottom)
+                    ShowWindowAsync(w,i.maximized?SW_SHOWMAXIMIZED:SW_SHOWNOACTIVATE);
+                else{
+                    p.rcNormalPosition=f;p.flags=0;p.showCmd=SW_SHOWNOACTIVATE;
+                    if(!SetWindowPlacement(w,&p))ShowWindowAsync(w,SW_SHOWNOACTIVATE);
+                }
+            }
+            i.parked=false;return;
+        }
         bool fresh=!i.fitted && options.fit;
-        if((fresh||drop)&&IsWindowEnabled(w)){
+        // A window that was maximized when it went off-stage must be refitted
+        // into the stage area on return; otherwise it covers the card lanes
+        // and makes the whole sidebar hide for a moment.
+        bool refitMax=i.maximized&&options.fit;
+        if((fresh||drop||refitMax)&&IsWindowEnabled(w)){
             bool sizable=(GetWindowLongPtr(w,GWL_STYLE)&WS_THICKFRAME)!=0;
             auto area=screen.area(options.recent,options.sides);
             i.autoMax=(i.autoMax||i.maximized)&&sizable&&!drop;
@@ -209,16 +254,18 @@ struct Desktop {
         }
         i.parked=false;
     }
-    void arrange(Options& options,bool explicitPick=false,POINT* drop=nullptr){
+    void arrange(Options& options,bool explicitPick=false,POINT* drop=nullptr,HWND skip=nullptr){
         if(suspended||inMove)return;
         auto members=model.group(model.active);
         for(auto& i:model.items)if(!i.dismissed&&i.group!=model.active)park(i);
         int n=0;
         for(auto it=members.rbegin();it!=members.rend();++it){
             auto& i=**it;
-            reveal(i,options,n++%4,explicitPick,(i.hwnd==model.focus)?drop:nullptr);
+            int depth=n++%4;
+            if(i.hwnd==skip)continue;   // revealed when the grow animation ends
+            reveal(i,options,depth,explicitPick,(i.hwnd==model.focus)?drop:nullptr);
         }
-        if(explicitPick&&model.focus){
+        if(explicitPick&&model.focus&&model.focus!=skip){
             auto w=model.focus;
             if(IsWindowEnabled(w))SetForegroundWindow(w);
             else if(auto popup=GetLastActivePopup(w))SetForegroundWindow(popup);
@@ -226,13 +273,24 @@ struct Desktop {
     }
     Sides overlap() {
         Sides covered=0;
-        for(auto i:model.group(model.active)){
-            if(IsIconic(i->hwnd))continue;
-            if(IsZoomed(i->hwnd))return Both;
-            auto r=bounds(i->hwnd);
-            if(r.left<screen.work.left+screen.lane()-screen.px(14))covered|=Left;
-            if(r.right>screen.work.right-screen.lane()+screen.px(14))covered|=Right;
-        }
+        auto consider=[&](HWND h){
+            if(!h||pidOf(h)==GetCurrentProcessId()||IsIconic(h)||shellDesktop(h))return;
+            if(IsZoomed(h)){covered=Both;return;}
+            auto r=bounds(h);
+            // A window being restored with ShowWindowAsync can briefly report
+            // its old minimized (-32000) rect before it lands. It does not
+            // actually cover a lane, so require a real intersection: checking
+            // only r.left/r.right made the whole strip vanish for a moment.
+            bool vertically=r.bottom>screen.work.top&&r.top<screen.work.bottom;
+            bool l=r.left<screen.work.left+screen.lane()-screen.px(14)&&r.right>screen.work.left;
+            bool rr=r.right>screen.work.right-screen.lane()+screen.px(14)&&r.left<screen.work.right;
+            if(vertically&&l)covered|=Left;
+            if(vertically&&rr)covered|=Right;
+        };
+        for(auto i:model.group(model.active))consider(i->hwnd);
+        // The foreground window may be an opt-out app that has no card. Still
+        // let the strip get out of its way when it covers a lane.
+        if(!covered)consider(GetForegroundWindow());
         return covered;
     }
     void tile(const Options& opts){

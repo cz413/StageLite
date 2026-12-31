@@ -4,11 +4,11 @@
 
 constexpr UINT MSG_PANEL=WM_APP+18;
 constexpr int POSITION_FIRST=30,ANGLE_FIRST=40,DIRECTION_FIRST=50,SPEED_BASE=30000;
-constexpr int TAB_ROW=60,OPT_GLASS=61,OPT_PINCH=62,OPT_STARTUP=63,OPT_ADMIN=64,OPT_UPDATE=65;
+constexpr int TAB_ROW=60,OPT_GLASS=61,OPT_PINCH=62,OPT_STARTUP=63,OPT_ADMIN=64,OPT_UPDATE=65,OPT_IGNORE=66;
 constexpr const wchar_t* directionLabels[]={L"外侧更近",L"内侧更近"};
 constexpr Sides sideChoices[]={Left,Both,Right};
 constexpr const wchar_t* sideLabels[]={L"左侧",L"双侧",L"右侧"};
-constexpr const wchar_t* angleLabels[]={L"24°",L"40°",L"54°"};
+constexpr const wchar_t* angleLabels[]={L"16°",L"24°",L"32°"};
 inline int choiceIndex(Sides s){return s==Left?0:s==Both?1:2;}
 inline constexpr wchar_t panelType[]=L"StageLite.Controls";
 inline bool darkMode(){
@@ -208,7 +208,7 @@ struct Paint {
 struct Panel{
     static constexpr int W=360,H=694;
     static constexpr int order[]={0,TAB_ROW,8,9,11,1,2,3,4,5,10,6,7};
-    static constexpr int more[]={0,TAB_ROW,OPT_GLASS,OPT_PINCH,OPT_STARTUP,OPT_ADMIN,OPT_UPDATE,6,7};
+    static constexpr int more[]={0,TAB_ROW,OPT_GLASS,OPT_PINCH,OPT_STARTUP,OPT_ADMIN,OPT_UPDATE,OPT_IGNORE,6,7};
     static constexpr int speedStart=128,speedEnd=270;
     HWND owner{},window{};
     Options* opt=nullptr;
@@ -241,8 +241,9 @@ struct Panel{
     static int rowY(int id){return 218+(id-OPT_GLASS)*70+(id>=OPT_ADMIN?14:0);}
     void drawGeneral(Paint& p){
         p.section(218,210);p.section(442,140);
-        auto startupHint=login==Startup::State::Moved?L"启动路径已变更，点按更新":
-            login==Startup::State::Unavailable?L"启动文件夹不可用，请检查权限":L"登录 Windows 时以普通权限启动";
+        auto startupHint=login==Startup::State::Moved?(admin?L"开机启动将改用管理员方式，点按更新":L"启动路径已变更，点按更新"):
+            login==Startup::State::Unavailable?L"启动文件夹不可用，请检查权限":
+            (admin?L"登录 Windows 时以管理员权限启动":L"登录 Windows 时以普通权限启动");
         auto sheet=[&](int id,const wchar_t* title,const wchar_t* detail,const wchar_t* action=nullptr,bool inactive=false){
             int y=rowY(id);
             if(id!=OPT_GLASS&&id!=OPT_ADMIN)p.r(32,y,296,.8f,.4f,p.line);
@@ -259,7 +260,9 @@ struct Panel{
         sheet(OPT_STARTUP,L"开机自启动",startupHint);
         sheet(OPT_ADMIN,L"兼容管理员应用",admin?L"本次运行已获得管理员权限":L"管理以更高权限运行的窗口",admin?L"已启用":L"本次启用",admin);
         sheet(OPT_UPDATE,L"软件更新",L"从 GitHub 检查最新正式版",checking?L"检查中…":L"检查更新",checking);
-        p.label(L"移出后，可从任务栏或“已移出侧栏”找回。",12,590,336,30,12,p.muted,false,1);
+        p.label(L"移出后可从任务栏找回。",12,588,200,34,12,p.muted,false,0);
+        if(hover==OPT_IGNORE)p.r(224,586,116,34,9,p.hot);
+        p.label(L"不参与的应用…",224,586,116,34,12.5f,dark?0xffcee4ff:p.accent,true,1);
     }
     void draw(HDC dest,RECT rc){
         Surface temp(width(rc),height(rc));if(!temp.pixels)return;
@@ -333,6 +336,7 @@ struct Panel{
                 if(focus==0)roundPath(path,294,19,51,33,15);
                 else if(focus==TAB_ROW)roundPath(path,18,69,324,34,16);
                 else if(focus>=OPT_GLASS&&focus<=OPT_UPDATE)roundPath(path,21,rowY(focus)+3,318,64,12);
+                else if(focus==OPT_IGNORE)roundPath(path,221,583,122,40,11);
                 else if(focus==10)roundPath(path,21,540,318,40,10);
                 else if(focus==11)roundPath(path,21,308,318,40,10);
                 else if(focus>=8)roundPath(path,21,220+44*(focus-8),318,40,10);
@@ -355,6 +359,7 @@ struct Panel{
                     if((id==OPT_ADMIN&&admin)||(id==OPT_UPDATE&&checking))return -1;
                     return id;
                 }
+            if(y>=584&&y<622&&x>=222&&x<=342)return OPT_IGNORE;
             return -1;
         }
         if(y>=218&&y<306)return (y-218)/44+8;

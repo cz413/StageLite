@@ -6,10 +6,10 @@
 #include "updates.h"
 
 constexpr UINT MSG_TRAY=WM_APP+23,MSG_OTHER=WM_APP+24;
-constexpr UINT T_SYNC=1,T_RETRACT=2,T_SETTLE=3,T_DISPLAY=4,T_TRAY=5,T_FLIGHT=6,T_RECHECK=7;
+constexpr UINT T_SYNC=1,T_RETRACT=2,T_SETTLE=3,T_DISPLAY=4,T_TRAY=5,T_FLIGHT=6,T_RECHECK=7,T_GROW=8,T_GROWEND=9,T_CARDS=10;
 enum : UINT { ACT_TOGGLE=10,ACT_RECENT,ACT_DETACH,ACT_DESKTOP,ACT_TILE,ACT_OPTIONS,
-    ACT_EXIT,ACT_ADD,ACT_SPLIT,ACT_SELECT,ACT_FOCUS,ACT_MOVE,ACT_AUTO,ACT_RESCAN,ACT_DISMISS,ACT_GROUPS=100,
-    ACT_WINDOW=2000,ACT_CHECK=12000 };
+    ACT_EXIT,ACT_ADD,ACT_SPLIT,ACT_SELECT,ACT_FOCUS,ACT_MOVE,ACT_AUTO,ACT_RESCAN,ACT_DISMISS,ACT_IGNORE,
+    ACT_GROUPS=100,ACT_WINDOW=2000,ACT_CHECK=12000 };
 #ifdef STAGELITE_QA
 constexpr auto controlType=L"StageLite.TestOwner";
 #else
@@ -24,15 +24,21 @@ struct Manager {
     Rail rail;
     PinchGuard pinchGuard;
     Flight flight;
+    Grow grow;
+    HWND growTarget{};
+    RECT growDest{};
+    int growChecks=0,growFade=0;
+    bool growHandoff=false;
     Options options;
     Panel panel;
     vector<HWINEVENTHOOK> hooks;
     HWINEVENTHOOK moveHook{};
     HWND watched{},pendingFocus{},moveSource{};
+    HWND ignoreWin{},ignoreEdit{};HFONT ignoreFont{};
     UINT taskbarCreated{};
     bool enabled=false,ending=false,menuOpen=false,trayAdded=false;
     bool userDesktop=false,systemMotion=true,primaryKey=false,recentKey=false,detachKey=false;
-    bool syncPending=false;
+    bool syncPending=false,cardTimer=false;
     ULONGLONG quietUntil=0;
     int trayRetries=0;
     static inline Manager* current{};
@@ -146,6 +152,8 @@ struct Manager {
                 SetWindowPos(panel.window,HWND_TOPMOST,0,0,0,0,SWP_NOACTIVATE|SWP_NOMOVE|SWP_NOSIZE);
             watch(model.focus);
         }
+        if(rail.closingBusy()&&!cardTimer)
+            cardTimer=SetTimer(host,T_CARDS,15,nullptr)!=0;
         int windows=0;
         for(auto& i:model.items)if(i.available&&!i.dismissed)windows++;
         int sets=int(model.recent().size())+(model.active?1:0);
@@ -158,15 +166,16 @@ struct Manager {
         quietUntil=GetTickCount64()+135;userDesktop=false;
         SetTimer(host,T_SETTLE,165,nullptr);
     }
-    void apply(bool pick=false,POINT* destination=nullptr){
+    void apply(bool pick=false,POINT* destination=nullptr,HWND skip=nullptr){
         stopFlight();
         rail.rewind();
-        desk.arrange(options,pick,destination);
+        desk.arrange(options,pick,destination,skip);
         settledSoon(pick?model.focus:nullptr);redraw();
     }
     void sync(bool initial=false){
         if(!enabled||ending)return;
         if(menuOpen||rail.busy()||desk.inMove)return;
+        if(growTarget)return;
         if(!initial&&GetTickCount64()<quietUntil)return;
         HWND front=GetForegroundWindow();
 #ifdef STAGELITE_QA
@@ -176,7 +185,7 @@ struct Manager {
     }
     void updateForeground(HWND front,bool initial){
         if(coversDisplay(front,frame)){
-            desk.suspended=true;stopFlight();rail.hide();watch(front);return;
+            desk.suspended=true;stopFlight();stopGrow(false);rail.hide();watch(front);return;
         }
         bool resume=desk.suspended;desk.suspended=false;
         auto old=model.focus;Group was=model.active;
@@ -219,8 +228,9 @@ struct Manager {
             detachKey=RegisterHotKey(host,ACT_DETACH,MOD_CONTROL|MOD_ALT|MOD_NOREPEAT,'G');
 #endif
         }else{
-            uninstall();stopFlight();rail.hide();
-            for(UINT t:{T_SYNC,T_SETTLE,T_RETRACT,T_RECHECK})KillTimer(host,t);
+            uninstall();stopFlight();stopGrow(false);rail.hide();
+            for(UINT t:{T_SYNC,T_SETTLE,T_RETRACT,T_RECHECK,T_FLIGHT,T_GROW,T_GROWEND,T_CARDS})KillTimer(host,t);
+            cardTimer=false;
             if(recentKey)UnregisterHotKey(host,ACT_RECENT);
             if(detachKey)UnregisterHotKey(host,ACT_DETACH);
             recentKey=detachKey=false;
@@ -230,6 +240,68 @@ struct Manager {
     }
     void stopFlight(){
         if(flight.view){KillTimer(host,T_FLIGHT);flight.clear();}
+    }
+    void stopGrow(bool complete=false){
+        if(!growTarget&&!grow.view)return;
+        KillTimer(host,T_GROW);
+        HWND target=growTarget;
+        if(complete&&target&&IsWindow(target)&&enabled&&!ending&&model.get(target)&&model.focus==target){
+            // Show the real window while the preview still covers the same
+            // rectangle, wait until the window really sits at the final place,
+            // then drop the preview. DWM transitions are suppressed for that
+            // window so the restore cannot animate or flash underneath.
+            grow.paint(1.0);
+            BOOL off=TRUE;
+            DwmSetWindowAttribute(target,DWMWA_TRANSITIONS_FORCEDISABLED,&off,sizeof off);
+            apply(true);
+            growHandoff=true;growChecks=0;growFade=0;
+            SetTimer(host,T_GROWEND,30,nullptr);
+            return;
+        }
+        KillTimer(host,T_GROWEND);
+        if(target&&IsWindow(target)&&growHandoff){
+            BOOL on=FALSE;
+            DwmSetWindowAttribute(target,DWMWA_TRANSITIONS_FORCEDISABLED,&on,sizeof on);
+        }
+        growHandoff=false;
+        growTarget=nullptr;
+        grow.clear();
+    }
+    void endGrow(){
+        KillTimer(host,T_GROWEND);
+        if(growTarget&&IsWindow(growTarget)){
+            BOOL on=FALSE;
+            DwmSetWindowAttribute(growTarget,DWMWA_TRANSITIONS_FORCEDISABLED,&on,sizeof on);
+        }
+        growHandoff=false;
+        growTarget=nullptr;
+        grow.clear();
+    }
+    void tickGrow(){
+        HWND target=growTarget;
+        int tries=++growChecks;
+        bool ready=target&&IsWindow(target)&&IsWindowVisible(target)&&!IsIconic(target);
+        if(ready){
+            RECT r=bounds(target);
+            ready=std::abs(r.left-growDest.left)<=4&&std::abs(r.top-growDest.top)<=4&&
+                  std::abs(r.right-growDest.right)<=4&&std::abs(r.bottom-growDest.bottom)<=4;
+        }
+        // Keep the preview until the window has been at its final rect for at
+        // least one extra tick, or give up after a short safety timeout.
+        if(ready&&tries>=2){
+            // Cross-fade the preview out over the already-painted real window
+            // so the hand-off cannot look like a close-then-open.
+            if(grow.projected.thumb){
+                growFade++;
+                float a=1.f-float(growFade)/6.f;
+                grow.fade(max(0.f,a));
+                if(a<=0.f){endGrow();return;}
+                SetTimer(host,T_GROWEND,16,nullptr);return;
+            }
+            endGrow();return;
+        }
+        if((!ready&&tries>=24)||!target){endGrow();return;}
+        SetTimer(host,T_GROWEND,25,nullptr);
     }
     void choose(HWND w,bool add,POINT* dest=nullptr){
         auto i=model.get(w);
@@ -247,14 +319,13 @@ struct Manager {
             SetForegroundWindow(w);schedule(160);revisit();return;
         }
         if(auto active=model.get(model.focus);add&&active&&active->previewOnly)return;
-        HWND previous=model.focus;Group before=model.active;
-        bool zoom=options.motion&&systemMotion&&!add&&before&&i->group!=before&&
-            !rail.cards.empty()&&previous&&!IsIconic(previous)&&IsWindowVisible(previous);
-        RECT origin=zoom?bounds(previous):RECT{};
+        // Switch directly: no flying preview between the card and the real
+        // window. The preview-based animation looked smooth in theory but the
+        // hand-off from thumbnail to live window always showed a small stall;
+        // a clean instant switch is both simpler and consistent.
         if(add&&model.active&&model.active!=i->group)model.merge(i->group,model.active);
-        model.select(i);apply(true,dest);
-        if(zoom&&flight.begin(rail,previous,before,origin,options)&&!SetTimer(host,T_FLIGHT,15,nullptr))
-            flight.clear();
+        model.select(i);
+        apply(true,dest);
     }
     bool dismiss(HWND w){
         auto i=model.get(w);
@@ -317,6 +388,7 @@ struct Manager {
             if(!updates::begin(host))PostMessage(host,updates::complete,0,updates::offline);
             return;
         }
+        if(idx==OPT_IGNORE){openIgnore();return;}
         if(idx==DIRECTION_FIRST||idx==DIRECTION_FIRST+1){
             options.outerNear=idx==DIRECTION_FIRST;
             stopFlight();options.save();redraw();panel.refresh();return;
@@ -372,6 +444,62 @@ struct Manager {
         }
         panel.refresh();
     }
+    static LRESULT CALLBACK ignoreProc(HWND w,UINT msg,WPARAM wp,LPARAM lp){
+        if(msg==WM_NCCREATE)SetWindowLongPtr(w,GWLP_USERDATA,(LONG_PTR)((CREATESTRUCT*)lp)->lpCreateParams);
+        auto a=(Manager*)GetWindowLongPtr(w,GWLP_USERDATA);
+        if(!a)return DefWindowProc(w,msg,wp,lp);
+        if(msg==WM_COMMAND){
+            int id=LOWORD(wp);
+            if(id==1){
+                int n=GetWindowTextLengthW(a->ignoreEdit);
+                wstring text(size_t(n)+1,0);
+                GetWindowTextW(a->ignoreEdit,text.data(),n+1);
+                a->options.ignore=Options::splitApps(text);
+                a->options.save();
+                DestroyWindow(w);
+                if(a->enabled){a->desk.scan(a->options.together);a->redraw();}
+                a->panel.refresh();
+                return 0;
+            }
+            if(id==2||id==IDCANCEL){DestroyWindow(w);return 0;}
+            return 0;
+        }
+        if(msg==WM_CLOSE){DestroyWindow(w);return 0;}
+        if(msg==WM_DESTROY){
+            a->ignoreWin=nullptr;a->ignoreEdit=nullptr;
+            if(a->ignoreFont){DeleteObject(a->ignoreFont);a->ignoreFont=nullptr;}
+            return 0;
+        }
+        return DefWindowProc(w,msg,wp,lp);
+    }
+    void openIgnore(){
+        if(ignoreWin){SetForegroundWindow(ignoreWin);return;}
+        registerType(L"StageLite.Ignore",ignoreProc);
+        wstring text;
+        for(auto& e:options.ignore){if(!text.empty())text+=L"\r\n";text+=e;}
+        int dpi=frame.dpi;
+        auto S=[&](int v){return MulDiv(v,dpi,96);};
+        int w=S(420),h=S(330);
+        int x=frame.work.left+(width(frame.work)-w)/2,y=frame.work.top+(height(frame.work)-h)/2;
+        ignoreWin=CreateWindowEx(WS_EX_TOOLWINDOW,L"StageLite.Ignore",L"不参与台前调度的应用",
+            WS_POPUP|WS_CAPTION|WS_SYSMENU|WS_VISIBLE,x,y,w,h,host,nullptr,module,this);
+        if(!ignoreWin)return;
+        ignoreFont=CreateFontW(-S(14),0,0,0,FW_NORMAL,0,0,0,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Microsoft YaHei UI");
+        HWND hint=CreateWindowEx(0,L"STATIC",L"每行一个可执行文件名，例如 valorant.exe 或 chrome.exe。\r\n全屏窗口始终不参与台前调度。",
+            WS_CHILD|WS_VISIBLE,S(16),S(12),S(388),S(44),ignoreWin,nullptr,module,nullptr);
+        ignoreEdit=CreateWindowEx(WS_EX_CLIENTEDGE,L"EDIT",text.c_str(),
+            WS_CHILD|WS_VISIBLE|WS_VSCROLL|ES_MULTILINE|ES_AUTOVSCROLL|WS_TABSTOP,
+            S(16),S(60),S(388),S(194),ignoreWin,(HMENU)3,module,nullptr);
+        HWND save=CreateWindowEx(0,L"BUTTON",L"保存",WS_CHILD|WS_VISIBLE|BS_DEFPUSHBUTTON|WS_TABSTOP,
+            S(244),S(266),S(76),S(30),ignoreWin,(HMENU)1,module,nullptr);
+        HWND cancel=CreateWindowEx(0,L"BUTTON",L"取消",WS_CHILD|WS_VISIBLE|WS_TABSTOP,
+            S(328),S(266),S(76),S(30),ignoreWin,(HMENU)2,module,nullptr);
+        for(HWND c:{hint,ignoreEdit,save,cancel})
+            if(c)SendMessage(c,WM_SETFONT,(WPARAM)ignoreFont,TRUE);
+        if(ignoreEdit)SendMessage(ignoreEdit,EM_SETLIMITTEXT,4095,0);
+        SetForegroundWindow(ignoreWin);if(ignoreEdit)SetFocus(ignoreEdit);
+    }
     void command(UINT cmd,HWND source=nullptr){
         if(cmd>=OPT_GLASS&&cmd<=OPT_UPDATE){option(int(cmd));return;}
         if((cmd>=POSITION_FIRST&&cmd<POSITION_FIRST+3)||(cmd>=ANGLE_FIRST&&cmd<ANGLE_FIRST+3)||
@@ -390,6 +518,7 @@ struct Manager {
             if(model.active){model.select(nullptr);apply();}else command(ACT_RECENT);
             break;
         case ACT_OPTIONS:panel.open(frame);break;
+        case ACT_IGNORE:openIgnore();break;
         case ACT_RESCAN:revisit();sync(true);break;
         case ACT_EXIT:PostMessage(host,WM_CLOSE,0,0);break;
         case ACT_ADD:choose(source,true);break;
@@ -535,6 +664,7 @@ struct Manager {
         AppendMenu(m,MF_POPUP,(UINT_PTR)more,L"通用与外观");
         line();
         entry(OPT_UPDATE,panel.checking?L"正在检查更新…":L"检查更新…",!panel.checking);
+        entry(ACT_IGNORE,L"不参与台前调度的应用…");
         entry(ACT_OPTIONS,L"台前调度设置…");entry(ACT_EXIT,L"退出并还原");
         POINT p=mouse();SetForegroundWindow(host);
         UINT cmd=TrackPopupMenuEx(m,TPM_RIGHTBUTTON|TPM_RETURNCMD|TPM_NONOTIFY,p.x,p.y,host,nullptr);
@@ -561,6 +691,9 @@ struct Manager {
     }
     void timer(UINT t){
         if(t==T_FLIGHT){if(!flight.step())KillTimer(host,t);return;}
+        if(t==T_GROW){if(!grow.step())stopGrow(true);return;}
+        if(t==T_GROWEND){tickGrow();return;}
+        if(t==T_CARDS){rail.stepClosing();if(!rail.closingBusy()){KillTimer(host,t);cardTimer=false;}return;}
         KillTimer(host,t);
         switch(t){
         case T_SYNC:syncPending=false;sync();break;
@@ -585,8 +718,14 @@ struct Manager {
     }
     void start(bool atLogin=false){
         current=this;
+        desk.opts=&options;
         registerType(controlType,proc);
         registerType(Flight::type,[](HWND w,UINT msg,WPARAM wp,LPARAM lp)->LRESULT{
+            if(msg==WM_NCHITTEST)return HTTRANSPARENT;
+            if(msg==WM_MOUSEACTIVATE)return MA_NOACTIVATE;
+            return DefWindowProc(w,msg,wp,lp);
+        });
+        registerType(Grow::type,[](HWND w,UINT msg,WPARAM wp,LPARAM lp)->LRESULT{
             if(msg==WM_NCHITTEST)return HTTRANSPARENT;
             if(msg==WM_MOUSEACTIVATE)return MA_NOACTIVATE;
             return DefWindowProc(w,msg,wp,lp);
@@ -599,6 +738,10 @@ struct Manager {
         panel.admin=instance::elevated();
 #ifndef STAGELITE_QA
         options.load();
+        if(panel.admin){
+            auto login=panel.startup.state();
+            if(login==Startup::State::On||login==Startup::State::Moved)panel.startup.set(true);
+        }
         primaryKey=RegisterHotKey(host,ACT_TOGGLE,MOD_CONTROL|MOD_ALT|MOD_NOREPEAT,VK_SPACE);
         panel.hotkey=primaryKey;
         setEnabled(true);
